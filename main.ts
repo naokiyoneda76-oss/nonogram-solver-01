@@ -42,6 +42,10 @@ interface Automaton {
   stateCount: number;
   // trans[state] = list of [nextState, value]
   trans: [number, number][][];
+  // The same transitions flattened: for state s, the pairs live in
+  // flat[flatStart[s] .. flatStart[s+1]) as (nextState, value) couples.
+  flat: Int32Array;
+  flatStart: Int32Array;
   start: number;
   accept: boolean[];
 }
@@ -79,7 +83,22 @@ function buildAutomaton(clues: number[]): Automaton {
   const accept = new Array<boolean>(stateCount).fill(false);
   accept[S(m)] = true;
   if (m > 0) accept[T(m - 1)] = true;
-  return { stateCount, trans, start: S(0), accept };
+  const flatStart = new Int32Array(stateCount + 1);
+  let total = 0;
+  for (let s = 0; s < stateCount; s++) {
+    flatStart[s] = total;
+    total += trans[s]!.length * 2;
+  }
+  flatStart[stateCount] = total;
+  const flat = new Int32Array(total);
+  for (let s = 0; s < stateCount; s++) {
+    let k = flatStart[s]!;
+    for (const [ns, v] of trans[s]!) {
+      flat[k++] = ns;
+      flat[k++] = v;
+    }
+  }
+  return { stateCount, trans, flat, flatStart, start: S(0), accept };
 }
 
 // Deduce forced cells of one line. Returns null on contradiction, otherwise
@@ -87,48 +106,58 @@ function buildAutomaton(clues: number[]): Automaton {
 function deduceLine(cells: Int8Array, clues: number[], auto: Automaton): Int8Array | null {
   const n = cells.length;
   const S = auto.stateCount;
-  // forward[i][s]: state s reachable before cell i
-  const fwd: boolean[][] = [];
-  for (let i = 0; i <= n; i++) fwd.push(new Array<boolean>(S).fill(false));
-  fwd[0]![auto.start] = true;
+  const flat = auto.flat;
+  const flatStart = auto.flatStart;
+  // fwd[i*S+s]: state s reachable before cell i; bwd likewise for the suffix.
+  const fwd = new Uint8Array((n + 1) * S);
+  const bwd = new Uint8Array((n + 1) * S);
+  fwd[auto.start] = 1;
   for (let i = 0; i < n; i++) {
     const cell = cells[i]!;
+    const curBase = i * S;
+    const nxtBase = (i + 1) * S;
     for (let s = 0; s < S; s++) {
-      if (!fwd[i]![s]) continue;
-      for (const [ns, v] of auto.trans[s]!) {
-        if (cell === UNKNOWN || cell === v) fwd[i + 1]![ns] = true;
+      if (!fwd[curBase + s]) continue;
+      const end = flatStart[s + 1]!;
+      for (let k = flatStart[s]!; k < end; k += 2) {
+        const v = flat[k + 1]!;
+        if (cell === UNKNOWN || cell === v) fwd[nxtBase + flat[k]!] = 1;
       }
     }
   }
   let anyAccept = false;
-  for (let s = 0; s < S; s++) if (fwd[n]![s] && auto.accept[s]) anyAccept = true;
+  for (let s = 0; s < S; s++) if (fwd[n * S + s] && auto.accept[s]) anyAccept = true;
   if (!anyAccept) return null;
-  // backward[i][s]: an accepting end is reachable from state s before cell i
-  const bwd: boolean[][] = [];
-  for (let i = 0; i <= n; i++) bwd.push(new Array<boolean>(S).fill(false));
-  for (let s = 0; s < S; s++) if (auto.accept[s]) bwd[n]![s] = true;
+  for (let s = 0; s < S; s++) if (auto.accept[s]) bwd[n * S + s] = 1;
   for (let i = n - 1; i >= 0; i--) {
     const cell = cells[i]!;
+    const curBase = i * S;
+    const nxtBase = (i + 1) * S;
     for (let s = 0; s < S; s++) {
-      for (const [ns, v] of auto.trans[s]!) {
-        if ((cell === UNKNOWN || cell === v) && bwd[i + 1]![ns]) {
-          bwd[i]![s] = true;
+      const end = flatStart[s + 1]!;
+      for (let k = flatStart[s]!; k < end; k += 2) {
+        const v = flat[k + 1]!;
+        if ((cell === UNKNOWN || cell === v) && bwd[nxtBase + flat[k]!]) {
+          bwd[curBase + s] = 1;
           break;
         }
       }
     }
   }
-  if (!bwd[0]![auto.start]) return null;
+  if (!bwd[auto.start]) return null;
   const out = new Int8Array(cells);
   for (let i = 0; i < n; i++) {
     if (cells[i] !== UNKNOWN) continue;
     let canEmpty = false;
     let canFilled = false;
+    const curBase = i * S;
+    const nxtBase = (i + 1) * S;
     for (let s = 0; s < S; s++) {
-      if (!fwd[i]![s]) continue;
-      for (const [ns, v] of auto.trans[s]!) {
-        if (!bwd[i + 1]![ns]) continue;
-        if (v === EMPTY) canEmpty = true;
+      if (!fwd[curBase + s]) continue;
+      const end = flatStart[s + 1]!;
+      for (let k = flatStart[s]!; k < end; k += 2) {
+        if (!bwd[nxtBase + flat[k]!]) continue;
+        if (flat[k + 1] === EMPTY) canEmpty = true;
         else canFilled = true;
       }
     }
@@ -335,6 +364,10 @@ function probeAll(sv: Solver, grid: Int8Array): boolean {
 // of the line (row or column) that has the fewest placements left.
 // Placement order and line choice are fixed, so the search is deterministic.
 function search(sv: Solver, grid: Int8Array): Int8Array | null {
+  // Charge each search node for its placement counting and enumeration,
+  // which propagate() calls alone do not account for.
+  sv.workLeft -= 200;
+  if (sv.workLeft < 0) throw new WorkExhausted();
   if (!probeAll(sv, grid)) return null;
   if (countUnknown(grid) === 0) return grid;
   const { width, height } = sv.p;
@@ -377,9 +410,9 @@ function search(sv: Solver, grid: Int8Array): Int8Array | null {
 // tier gets a bounded budget so the whole set always finishes well inside
 // the time limit, deterministically.
 function workBudgetFor(cells: number): number {
-  if (cells <= 1200) return 200000;
-  if (cells <= 2600) return 120000;
-  return 4500;
+  if (cells <= 1200) return 120000;
+  if (cells <= 2600) return 150000;
+  return 3000;
 }
 
 function solvePuzzle(p: Puzzle): Int8Array {
